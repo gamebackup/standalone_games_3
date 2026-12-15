@@ -108,8 +108,6 @@ body {
 }
 		</style>
 		<link id="-gd-engine-icon" rel="icon" type="image/png" href="index.icon.png" />
-<link rel="apple-touch-icon" href="index.apple-touch-icon.png"/>
-<link rel="manifest" href="index.manifest.json">
 
 	</head>
 	<body>
@@ -129,9 +127,73 @@ body {
 
 		<script src="index.js"></script>
 		<script>
-const GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":true,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":51971404,"index.wasm":1508095},"focusCanvas":true,"gdextensionLibs":["godot_rapier.wasm"],"godotPoolSize":4,"serviceWorker":"index.service.worker.js"};
+const GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":true,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":51971404,"index.wasm":1508095},"focusCanvas":true,"gdextensionLibs":["godot_rapier.wasm"],"godotPoolSize":4};
 const GODOT_THREADS_ENABLED = false;
-const engine = new Engine(GODOT_CONFIG);
+
+// index.pck and index.side.wasm are stored as numbered parts (host size limit).
+// Join the parts in memory, then hand the joined blobs to the engine when it fetches them.
+const nativeFetch = window.fetch.bind(window);
+const blobUrls = Object.create(null);
+
+async function joinParts(name, count, expectedSize, type) {
+	const urls = Array.from({ length: count }, (_, i) => `${name}.part${String(i + 1).padStart(4, '0')}`);
+	const parts = await Promise.all(urls.map((url) => nativeFetch(url).then((res) => {
+		if (!res.ok) {
+			throw new Error(`Failed loading file '${url}' (HTTP ${res.status})`);
+		}
+		return res.arrayBuffer();
+	})));
+	let blob;
+	if (name === 'index.pck') {
+		// The export lists the Steam extension, but that library is not shipped for the web.
+		// Blank out its path so Godot skips the missing library without console errors.
+		const combined = new Uint8Array(expectedSize);
+		let offset = 0;
+		for (const part of parts) {
+			combined.set(new Uint8Array(part), offset);
+			offset += part.byteLength;
+		}
+		const needle = new TextEncoder().encode('res://addons/godotsteam/godotsteam.gdextension');
+		let pos = 0;
+		for (;;) {
+			pos = combined.indexOf(needle[0], pos);
+			if (pos < 0 || pos + needle.length > combined.length) {
+				break;
+			}
+			let match = true;
+			for (let j = 1; j < needle.length; j++) {
+				if (combined[pos + j] !== needle[j]) {
+					match = false;
+					break;
+				}
+			}
+			if (match) {
+				combined.fill(0x0a, pos, pos + needle.length);
+			}
+			pos += needle.length;
+		}
+		blob = new Blob([combined], { type });
+	} else {
+		blob = new Blob(parts, { type });
+	}
+	if (blob.size !== expectedSize) {
+		throw new Error(`Joined ${name} is ${blob.size} bytes, expected ${expectedSize}`);
+	}
+	blobUrls[name] = URL.createObjectURL(blob);
+}
+
+window.fetch = function (input, init) {
+	const url = typeof input === 'string' ? input : (input instanceof URL ? input.href : (input && input.url));
+	if (typeof url === 'string') {
+		const path = url.split('?')[0].split('#')[0];
+		for (const name in blobUrls) {
+			if (path === name || path.endsWith('/' + name)) {
+				return nativeFetch(blobUrls[name], init);
+			}
+		}
+	}
+	return nativeFetch(input, init);
+};
 
 (function () {
 	const statusOverlay = document.getElementById('status');
@@ -185,39 +247,18 @@ const engine = new Engine(GODOT_CONFIG);
 	});
 
 	if (missing.length !== 0) {
-		if (GODOT_CONFIG['serviceWorker'] && GODOT_CONFIG['ensureCrossOriginIsolationHeaders'] && 'serviceWorker' in navigator) {
-			let serviceWorkerRegistrationPromise;
-			try {
-				serviceWorkerRegistrationPromise = navigator.serviceWorker.getRegistration();
-			} catch (err) {
-				serviceWorkerRegistrationPromise = Promise.reject(new Error('Service worker registration failed.'));
-			}
-			// There's a chance that installing the service worker would fix the issue
-			Promise.race([
-				serviceWorkerRegistrationPromise.then((registration) => {
-					if (registration != null) {
-						return Promise.reject(new Error('Service worker already exists.'));
-					}
-					return registration;
-				}).then(() => engine.installServiceWorker()),
-				// For some reason, `getRegistration()` can stall
-				new Promise((resolve) => {
-					setTimeout(() => resolve(), 2000);
-				}),
-			]).then(() => {
-				// Reload if there was no error.
-				window.location.reload();
-			}).catch((err) => {
-				console.error('Error while registering service worker:', err);
-			});
-		} else {
-			// Display the message as usual
-			const missingMsg = 'Error\nThe following features required to run Godot projects on the Web are missing:\n';
-			displayFailureNotice(missingMsg + missing.join('\n'));
-		}
-	} else {
-		setStatusMode('progress');
-		engine.startGame({
+		const missingMsg = 'Error\nThe following features required to run Godot projects on the Web are missing:\n';
+		displayFailureNotice(missingMsg + missing.join('\n'));
+		return;
+	}
+
+	setStatusMode('progress');
+	Promise.all([
+		joinParts('index.pck', 3, GODOT_CONFIG.fileSizes['index.pck'], 'application/octet-stream'),
+		joinParts('index.side.wasm', 3, 44077147, 'application/wasm'),
+	]).then(() => {
+		const engine = new Engine(GODOT_CONFIG);
+		return engine.startGame({
 			'onProgress': function (current, total) {
 				if (current > 0 && total > 0) {
 					statusProgress.value = current;
@@ -227,10 +268,10 @@ const engine = new Engine(GODOT_CONFIG);
 					statusProgress.removeAttribute('max');
 				}
 			},
-		}).then(() => {
-			setStatusMode('hidden');
-		}, displayFailureNotice);
-	}
+		});
+	}).then(() => {
+		setStatusMode('hidden');
+	}, displayFailureNotice);
 }());
 		</script>
 	</body>
